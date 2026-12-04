@@ -1,0 +1,73 @@
+name: NE Mesh Firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selected-version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.ref.outputs.value }}
+      release_tag: ${{ steps.ref.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: ref
+        name: Read MCRS ref
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          value="$(cat MCRS_REF)"
+          test -n "$value"
+          version="${value//\//-}"
+          short_sha="${COMMIT_SHA:0:7}"
+          printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
+          printf 'release_tag=%s-%s\n' "$version" "$short_sha" >> "$GITHUB_OUTPUT"
+
+  firmware:
+    name: Build firmware
+    needs: selected-version
+    uses: neilalexander/mcrs/.github/workflows/build-images.yml@main
+    with:
+      REF: ${{ needs.selected-version.outputs.ref }}
+      PROFILE: nemesh.conf
+
+  draft-release:
+    name: Draft release
+    needs: [selected-version, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MCRS_REF: ${{ needs.selected-version.outputs.ref }}
+          RELEASE_TAG: ${{ needs.selected-version.outputs.release_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$(find release-assets -type f -print -quit)"
+          title="NE Mesh $MCRS_REF"
+          notes="NE Mesh firmware built from MCRS ref \`$MCRS_REF\`."
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --title "$title" --notes "$notes"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --title "$title" --notes "$notes" --target "$COMMIT_SHA"
+          fi
+          gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
